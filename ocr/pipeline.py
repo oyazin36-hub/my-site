@@ -74,21 +74,60 @@ def render_pages(pdf_path, zoom=RENDER_ZOOM):
 
 
 # --- 2. 前処理(くっきり化) -------------------------------------------
+def _skew_angle(gray):
+    """縮小画像を少しずつ回転させ、行ごとのインク量の偏りが最大になる角度を探す。
+    ±3°の範囲だけを探すので、ページを横倒しにするような誤回転は起きない。
+    (旧方式のminAreaRectはOpenCVの版で角度の定義が変わり、約90°回す危険があった)"""
+    small = cv2.resize(gray, (max(1, gray.shape[1] // 4), max(1, gray.shape[0] // 4)),
+                       interpolation=cv2.INTER_AREA)
+    thr = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+    h, w = thr.shape
+    ctr = (w / 2, h / 2)
+
+    def score(a):
+        m = cv2.getRotationMatrix2D(ctr, a, 1.0)
+        rot = cv2.warpAffine(thr, m, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
+        s = rot.sum(axis=1, dtype=np.float64) / 255.0
+        return float((s * s).sum())
+    best, bs = 0.0, score(0.0)
+    for a in np.arange(-3.0, 3.0001, 0.25):
+        s = score(float(a))
+        if s > bs:
+            bs, best = s, float(a)
+    c = best
+    for a in np.arange(c - 0.25, c + 0.2501, 0.05):
+        s = score(float(a))
+        if s > bs:
+            bs, best = s, float(a)
+    return round(best, 2)
+
+
 def _deskew(gray):
-    """スキャンの微妙な傾きをまっすぐに補正する。角度計算は縮小画像で行い高速化。"""
-    small = cv2.resize(gray, (gray.shape[1] // 3, gray.shape[0] // 3))
-    inv = cv2.bitwise_not(small)
-    thr = cv2.threshold(inv, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
-    coords = np.column_stack(np.where(thr > 0))
-    if len(coords) < 50:
+    """スキャンの微妙な傾きをまっすぐに補正する。"""
+    try:
+        ang = _skew_angle(gray)
+    except cv2.error:
         return gray
-    ang = cv2.minAreaRect(coords)[-1]
-    ang = -(90 + ang) if ang < -45 else -ang
-    if abs(ang) < 0.2:
+    if abs(ang) < 0.05:
         return gray
     h, w = gray.shape
-    m = cv2.getRotationMatrix2D((w // 2, h // 2), ang, 1.0)
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
     return cv2.warpAffine(gray, m, (w, h), flags=cv2.INTER_CUBIC, borderValue=255)
+
+
+def _line_len_for(inv):
+    """罫線とみなす線の最短長を文字の大きさから決める(文字高さの中央値×1.8)。
+    固定値だと、小さい字の見積では枠の短い線が残り、大きい字では「1」の縦棒が消える。"""
+    n, _lab, stats, _c = cv2.connectedComponentsWithStats(inv, connectivity=8)
+    max_h = inv.shape[0] / 20
+    hs = [int(stats[i, cv2.CC_STAT_HEIGHT]) for i in range(1, n)
+          if 8 <= stats[i, cv2.CC_STAT_HEIGHT] <= max_h
+          and stats[i, cv2.CC_STAT_WIDTH] <= stats[i, cv2.CC_STAT_HEIGHT] * 4
+          and stats[i, cv2.CC_STAT_AREA] >= 15]
+    if len(hs) < 30:
+        return 60
+    hs.sort()
+    return int(min(160, max(40, round(hs[len(hs) // 2] * 1.8))))
 
 
 def preprocess(gray):
@@ -99,7 +138,7 @@ def preprocess(gray):
     inv = cv2.bitwise_not(bw)
     # 罫線とみなす線の最短長。数字の縦棒(高さ≒文字サイズ)より十分長くしないと
     # 「1」や「4」の縦棒が罫線として消され、18,800→8,800 のような誤読になる
-    line_len = max(60, min(g.shape[0], g.shape[1]) // 25)
+    line_len = _line_len_for(inv)
     hor = cv2.morphologyEx(inv, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (line_len, 1)))
     ver = cv2.morphologyEx(inv, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, line_len)))
     lines = cv2.dilate(cv2.add(hor, ver), np.ones((3, 3), np.uint8), iterations=1)
@@ -261,17 +300,32 @@ def _ocr_key_strip(img, x0, x1, scale=2, whitelist='0123456789-M', parser=None):
     return res
 
 
+def _digits_dropped(a, b):
+    """aがbから1〜2桁抜けた形か(順序はそのまま)。例: 300 と 34100 → False, 3100 と 34100 → True"""
+    s, t = str(a), str(b)
+    d = len(t) - len(s)
+    if d < 1 or d > 2:
+        return False
+    i = 0
+    for ch in t:
+        if i < len(s) and s[i] == ch:
+            i += 1
+    return i == len(s)
+
+
 def _row_value(strip_gac, strip_clean, y0, y1, row_text='', ban=''):
     """1行の単価を、加工なし/あり(各2スケール)の列OCR結果から多数決で決める。
     ◎=両画像が一致 or 合計3票以上 / ○=2票 / △=1票(怪しい)。
     ヒットは (cy, 値, x)。10円きざみの候補を優先し、無い時だけ1円単位を
     採用(信頼度1段下げ)。同数の時は左側(単価列は金額列の左)を選ぶ。
-    ban: その行の品番の数字列。品番の先頭数字を価格と誤認した票を弾く。"""
+    ban: その行の品番の数字列。行テキストの中で品番の先頭数字を価格と誤認した票を弾く。
+    (列の読みには適用しない: 105-M007 の行の正しい単価 10,500 が「1050…」と
+    品番の先頭に一致して捨てられ、単価が読めなくなる原因だった)"""
     def _ok(v):
         s = str(v)
         return not (ban and len(s) >= 4 and ban.startswith(s))
-    gac = [h for h in strip_gac if y0 <= h[0] <= y1 and _ok(h[1])]
-    cln = [h for h in strip_clean if y0 <= h[0] <= y1 and _ok(h[1])]
+    gac = [h for h in strip_gac if y0 <= h[0] <= y1]
+    cln = [h for h in strip_clean if y0 <= h[0] <= y1]
     txt = [(y0, v, 10 ** 9) for v in _parse_prices(row_text, 1) if _ok(v)]
     allh = gac + cln + txt
     if not allh:
@@ -315,6 +369,13 @@ def _row_value(strip_gac, strip_clean, y0, y1, row_text='', ban=''):
                         or (w in tset and v not in tset))
             if any(w != v and _lead_d1(w, v) and _other_src(w) for w in cands):
                 conf = '△'
+        # 桁が抜けた/増えた別候補が拮抗している(例: 34100 と 3100)→要確認
+        if any(w != v and votes[w] >= n - 1
+               and (_digits_dropped(v, w) or _digits_dropped(w, v)) for w in votes):
+            conf = '△'
+        # 列の読みで1回しか出ていない値は、行テキストと一致していても要確認
+        if sum(1 for h in gac + cln if h[1] == v) <= 1:
+            conf = '△'
         return v, conf
 
     tens = [v for v in votes if v % PRICE_UNIT == 0]
@@ -415,12 +476,50 @@ def _learn_shape(texts):
     return None
 
 
+def _fix_o_zero(k):
+    """英字のグループでは0→O(例: 0M6283→OM6283)、数字のグループではO→0に直す。"""
+    out = []
+    for g in k.split('-'):
+        if re.search(r'[A-NP-Z]', g):
+            g = re.sub(r'^0(?=[A-Z])', 'O', g)
+            g = re.sub(r'([A-Z])0(?=[A-Z])', r'\1O', g)
+        elif re.search(r'\d', g):
+            g = g.replace('O', '0')
+        out.append(g)
+    return '-'.join(out)
+
+
 def _generic_key(text, shape, allow_space):
     for t in _candidates(text, allow_space):
         k = _clean_key(t)
         if _shape_of(k) == shape:
-            return k
+            return _fix_o_zero(k)
     return None
+
+
+def _key_word_span(items, W):
+    """行の中で品番が書かれている横範囲(x0, x1)。数字3つ以上の最初の単語と、
+    そこに隙間なく続く単語だけを含める(品名や単価の単語まで広げない)。"""
+    ws = sorted(items, key=lambda x: x['l'])
+    idx = next((i for i, x in enumerate(ws)
+                if sum(c.isdigit() for c in x['text']) >= 3 and x['l'] < W * 0.45), None)
+    if idx is None:
+        return None
+    x0, x1 = ws[idx]['l'], ws[idx]['l'] + ws[idx]['w']
+
+    def adj(x):
+        return max(10, (x.get('h') or 30) * 0.6)
+    for x in ws[idx + 1:]:
+        if x['l'] - x1 <= adj(x):
+            x1 = max(x1, x['l'] + x['w'])
+        else:
+            break
+    for x in reversed(ws[:idx]):
+        if x0 - (x['l'] + x['w']) <= adj(x):
+            x0 = min(x0, x['l'])
+        else:
+            break
+    return x0, x1
 
 
 def _anchored_key(text):
@@ -675,15 +774,23 @@ def extract_file(pdf_path, tanka_col_index=None):
             if key:
                 data_bands.append((key, rb['joined'], rb['y0'], rb['y1'], rb['items']))
         # 品番列のx範囲を推定
+        # (行内の数字の単語を全部含めると、狭い様式では単価列まで品番列に
+        #  飲み込まれて金額を読んでしまうので、品番の単語だけで決める)
         kxs = []
         for _key, _j, _y0, _y1, items in data_bands:
-            for x in items:
-                if x['l'] < W * 0.45 and sum(ch.isdigit() for ch in x['text']) >= 3:
-                    kxs += [x['l'], x['l'] + x['w']]
+            sp = _key_word_span(items, W)
+            if sp:
+                kxs += list(sp)
         if kxs:
             kx = (max(0, min(kxs) - 12), min(W, max(kxs) + 12))
         else:
             kx = (int(W * 0.02), int(W * 0.30))
+        # 行テキストの票は品番列より右の単語だけ(空白区切り)で作る。
+        # 無空白で全部つなぐと品番の数字と数量・単価が癒着して別の値になる
+        data_bands = [(k, ' '.join(x['text'] for x in sorted(items, key=lambda x: x['l'])
+                                   if x['l'] > kx[1] + 6),
+                       y0, y1, items, j)
+                      for k, j, y0, y1, items in data_bands]
         col = _pick_tanka_column(a['columns'], tanka_col_index)
         kcol = None                             # 単価が空欄の見積用: 金額列フォールバック
         if col is None:
@@ -774,7 +881,7 @@ def extract_file(pdf_path, tanka_col_index=None):
 
         # 列読みの各ヒットは「最も近い行」1つだけに割り当てる。
         # (行の縦範囲が広がった時に隣の行の値を取り込む誤りを防ぐ)
-        row_hs = [y1 - y0 for _, _, y0, y1, _i in data_bands]
+        row_hs = [y1 - y0 for _, _, y0, y1, *_r in data_bands]
         row_h = int(np.median(row_hs)) if row_hs else 40
 
         # 同じセルに品番が2行書かれ、OCRの揺れで別品番に見える行を統合する。
@@ -794,11 +901,12 @@ def extract_file(pdf_path, tanka_col_index=None):
                 p = merged[-1]
                 if ((b[2] + b[3]) / 2 - (p[2] + p[3]) / 2 <= row_h * 2.2
                         and _same_cell_variant(p[0], b[0])):
-                    merged[-1] = (p[0], p[1] + b[1], p[2], max(p[3], b[3]), p[4] + b[4])
+                    merged[-1] = (p[0], p[1] + ' ' + b[1], p[2], max(p[3], b[3]), p[4] + b[4],
+                                  p[5] + b[5])
                     continue
             merged.append(b)
         data_bands = merged
-        centers = [((y0 + y1) / 2) for _, _, y0, y1, _i in data_bands]
+        centers = [((y0 + y1) / 2) for _, _, y0, y1, *_r in data_bands]
         def _assign(hits):
             per = [[] for _ in data_bands]
             for h in hits:
@@ -819,7 +927,7 @@ def extract_file(pdf_path, tanka_col_index=None):
         per_kg = _assign(keys_g)
         per_kc = _assign(keys_c)
 
-        for bi, (key, joined, y0, y1, _items) in enumerate(data_bands):
+        for bi, (key, rtext, y0, y1, _items, joined) in enumerate(data_bands):
             jflag = '除外' in joined or '樹脂' in joined
             # 品番の多数決: 本文の読み1票 + 品番列の読み(最大4票)
             votes = Counter([key])
@@ -835,7 +943,7 @@ def extract_file(pdf_path, tanka_col_index=None):
             if not jflag:
                 ban = re.sub(r'\D', '', key)
                 cy0, cy1 = centers[bi] - 1, centers[bi] + 1
-                row_txt = '' if (kcol is not None or anchored) else joined
+                row_txt = '' if (kcol is not None or anchored) else rtext
                 price, conf = _row_value(per_sg[bi], per_sc[bi], cy0, cy1, row_txt, ban)
                 if price is None and kcol is not None:
                     price, conf = _row_value(per_ksg[bi], per_ksc[bi], cy0, cy1, '', ban)
@@ -865,7 +973,7 @@ def extract_file(pdf_path, tanka_col_index=None):
         # 本文OCRが行ごと見落とした品番を、品番列の読みから拾い直す
         # (加工なし/あり両方の読みで同じ品番・同じ高さに出た時だけ = 保守的)
         def _covered(cy):
-            return any(by0 - 4 <= cy <= by1 + 4 for _, _, by0, by1, _i in data_bands)
+            return any(by0 - 4 <= cy <= by1 + 4 for _, _, by0, by1, *_r in data_bands)
         pend = {}
         for src, hits in (('g', keys_g), ('c', keys_c)):
             for cy, k in hits:
