@@ -116,7 +116,7 @@ thead th{background:#1f3a5f!important;-webkit-print-color-adjust:exact;print-col
 <header class="topbar no-print">
   <h1>相見積もり比較アプリ <span style="font-size:13px">HTML版</span></h1>
   <span class="tag">インストール不要・ブラウザだけで動作</span>
-  <span class="tag" style="margin-left:auto">版 2026-07-19c</span>
+  <span class="tag" style="margin-left:auto">版 2026-12-10a</span>
 </header>
 
 <section class="panel no-print" id="upload-panel">
@@ -350,10 +350,20 @@ function learnShape(texts){
   }
   return null;
 }
+// 英字のOと数字の0の取り違えを、前後の文字から直す。
+// 英字を含む区切り(OM6283)では、先頭や英字に挟まれた0はO(0M6283→OM6283)。
+// 数字とOだけの区切り(OO1)では、Oは0(OO1→001)。
+function fixOZero(k){
+  return k.split('-').map(g=>{
+    if(/[A-NP-Z]/.test(g)) return g.replace(/^0(?=[A-Z])/,'O').replace(/([A-Z])0(?=[A-Z])/g,'$1O');
+    if(/\d/.test(g)) return g.replace(/O/g,'0');
+    return g;
+  }).join('-');
+}
 function genericKey(text, shape, allowSpace){
   for(const t of keyCandidates(text,allowSpace)){
     const k=cleanKeyTok(t);
-    if(shapeOf(k)===shape) return k;
+    if(shapeOf(k)===shape) return fixOZero(k);
   }
   return null;
 }
@@ -402,40 +412,97 @@ function preprocess(srcCanvas){
   cv.adaptiveThreshold(g,bw,255,cv.ADAPTIVE_THRESH_GAUSSIAN_C,cv.THRESH_BINARY,31,15);
   const inv=new cv.Mat(); cv.bitwise_not(bw,inv);
   const hor=new cv.Mat(), ver=new cv.Mat();
-  // 罫線とみなす線の最短長。数字の縦棒(高さ≒文字サイズ)より十分長くしないと
-  // 「1」や「4」の縦棒が罫線として消され、18,800→8,800 のような誤読になる
-  const lineLen=Math.max(60,(Math.min(W,H)/25)|0);
+  // 罫線とみなす線の最短長 = このページの文字の高さ×1.8。
+  // 短すぎると「1」「4」の縦棒が罫線として消え(18,800→8,800)、
+  // 長すぎると行ごとの短い枠線が消えずに文字に混ざる。固定値ではどちらかが壊れる
+  const lineLen=lineLenFor(inv);
   const kh=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(lineLen,1));
   const kv=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(1,lineLen));
   cv.morphologyEx(inv,hor,cv.MORPH_OPEN,kh);
   cv.morphologyEx(inv,ver,cv.MORPH_OPEN,kv);
+  // 縦の罫線はFAX等で途切れがち。列の区切り線は隙間をつないで探し、
+  // 見つかった区切り線の位置(±3px=線の太さ程度)に限って、途切れた線の切れ端も消す。
+  // (ページ全体や広い幅で隙間をつなぐと、線に接した末尾の「0」や文字の縦画まで消してしまう)
+  const gapLen=Math.max(9,Math.round(lineLen/3));
+  const columns=detectColumns(g,gapLen);
+  const kc=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(1,gapLen));
+  const invC=new cv.Mat(); cv.morphologyEx(inv,invC,cv.MORPH_CLOSE,kc);
+  const verC=new cv.Mat(); cv.morphologyEx(invC,verC,cv.MORPH_OPEN,kv);
+  const band=cv.Mat.zeros(H,W,cv.CV_8U);
+  columns.forEach(f=>{ const x=Math.round(f*W);
+    cv.rectangle(band,new cv.Point(Math.max(0,x-3),0),new cv.Point(Math.min(W-1,x+3),H-1),new cv.Scalar(255),-1); });
+  cv.bitwise_and(verC,band,verC);
+  cv.bitwise_and(verC,inv,verC);   // 実際にインクがある所だけ
+  const horC=brokenRuleRows(inv,gapLen);   // 途切れた横罫線(同じく線の行だけ)
   const lines=new cv.Mat(); cv.add(hor,ver,lines);
   const k3=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(3,3));
   cv.dilate(lines,lines,k3);
+  // 切れ端は膨らませずに消す(膨らませると線に接した数字を削る)
+  cv.add(lines,verC,lines); cv.add(lines,horC,lines); horC.delete();
   const clean=new cv.Mat(); cv.bitwise_or(bw,lines,clean);
   cv.medianBlur(clean,clean,3);
 
-  const columns=detectColumns(g);
+  // 読み取り用の加工なし版: 濃淡はそのままで罫線の画素だけ白くする。
+  // FAXの太い区切り線が列の両端に入ると、OCRが列全体を読めなくなるため。
+  // (画面に出す拡大画像は罫線つきの gacCanvas を使う)
+  const gacNL=gac.clone(); gacNL.setTo(new cv.Scalar(255),lines);
 
   // canvas化
   const gacCanvas=document.createElement('canvas'); cv.imshow(gacCanvas,gac);
+  const gacNLCanvas=document.createElement('canvas'); cv.imshow(gacNLCanvas,gacNL);
   const cleanCanvas=document.createElement('canvas'); cv.imshow(cleanCanvas,clean);
 
-  [g,gac,bw,inv,hor,ver,lines,clean,kh,kv,k3].forEach(m=>{try{m.delete();}catch(e){}});
-  return {gacCanvas,cleanCanvas,columns,W,H};
+  [g,gac,gacNL,bw,inv,invC,verC,band,hor,ver,lines,clean,kh,kv,kc,k3].forEach(m=>{try{m.delete();}catch(e){}});
+  return {gacCanvas,gacNLCanvas,cleanCanvas,columns,W,H,lineLen};
+}
+
+// 途切れた横罫線(FAXの破線状の線)を探して、その線の画素だけを返す。
+// 小さな隙間をつないだ後、ページ幅の半分以上続く行だけを罫線とみなす。
+// 文字の行は列の間の空白で途切れるので半分に届かず、文字は消さない
+function brokenRuleRows(inv,gapLen){
+  const W=inv.cols, H=inv.rows;
+  const t=new cv.Mat();
+  const kc=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(gapLen,1));
+  cv.morphologyEx(inv,t,cv.MORPH_CLOSE,kc); kc.delete();
+  const ko=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(Math.max(100,(W/8)|0),1));
+  cv.morphologyEx(t,t,cv.MORPH_OPEN,ko); ko.delete();
+  const sum=new cv.Mat(); cv.reduce(t,sum,1,cv.REDUCE_SUM,cv.CV_32S);
+  const rowMask=cv.Mat.zeros(H,W,cv.CV_8U);
+  for(let y=0;y<H;y++){
+    if(sum.intAt(y,0)/255 > W*0.5)
+      cv.rectangle(rowMask,new cv.Point(0,Math.max(0,y-2)),new cv.Point(W-1,Math.min(H-1,y+2)),new cv.Scalar(255),-1);
+  }
+  sum.delete();
+  cv.bitwise_and(t,rowMask,t); rowMask.delete();
+  cv.bitwise_and(t,inv,t);
+  return t;
+}
+
+// 文字の高さ(連結成分の高さの中央値)から罫線とみなす最短長を決める
+function lineLenFor(inv){
+  const labels=new cv.Mat(), stats=new cv.Mat(), cents=new cv.Mat();
+  let medH=0;
+  try{
+    const n=cv.connectedComponentsWithStats(inv,labels,stats,cents,8,cv.CV_32S);
+    const hs=[]; const maxH=inv.rows/20;
+    for(let i=1;i<n;i++){
+      const w=stats.intAt(i,cv.CC_STAT_WIDTH), h=stats.intAt(i,cv.CC_STAT_HEIGHT), a=stats.intAt(i,cv.CC_STAT_AREA);
+      if(h>=8 && h<=maxH && w<=h*4 && a>=15) hs.push(h);
+    }
+    if(hs.length>=30){ hs.sort((p,q)=>p-q); medH=hs[(hs.length/2)|0]; }
+  }catch(e){}
+  [labels,stats,cents].forEach(m=>{try{m.delete();}catch(e){}});
+  if(!medH) return 60;
+  return Math.min(160,Math.max(40,Math.round(medH*1.8)));
 }
 
 function deskew(gray){
+  // 傾き補正: 縮小画像を少しずつ回転させ、行ごとのインク量の偏りが最大になる
+  // (文字の行と罫線がいちばん水平に揃う)角度を探す。±3°の範囲だけを探すので、
+  // ページを横倒しにするような大きな誤回転は起きない。
   try{
-    const small=new cv.Mat();
-    cv.resize(gray,small,new cv.Size(Math.max(1,gray.cols>>2),Math.max(1,gray.rows>>2)));
-    const inv=new cv.Mat(); cv.bitwise_not(small,inv); small.delete();
-    const thr=new cv.Mat(); cv.threshold(inv,thr,0,255,cv.THRESH_BINARY+cv.THRESH_OTSU); inv.delete();
-    const pts=new cv.Mat(); cv.findNonZero(thr,pts); thr.delete();
-    if(pts.rows<50){pts.delete();return gray.clone();}
-    const rect=cv.minAreaRect(pts); pts.delete();
-    let ang=rect.angle; if(ang<-45) ang=-(90+ang); else ang=-ang;
-    if(Math.abs(ang)<0.2) return gray.clone();
+    const ang=skewAngle(gray);
+    if(Math.abs(ang)<0.05) return gray.clone();
     const dst=new cv.Mat();
     const M=cv.getRotationMatrix2D(new cv.Point(gray.cols/2,gray.rows/2),ang,1);
     cv.warpAffine(gray,dst,M,new cv.Size(gray.cols,gray.rows),cv.INTER_CUBIC,cv.BORDER_CONSTANT,new cv.Scalar(255));
@@ -443,13 +510,38 @@ function deskew(gray){
     return dst;
   }catch(e){ return gray.clone(); }
 }
+function skewAngle(gray){
+  const small=new cv.Mat();
+  cv.resize(gray,small,new cv.Size(Math.max(1,gray.cols>>2),Math.max(1,gray.rows>>2)),0,0,cv.INTER_AREA);
+  const thr=new cv.Mat(); cv.threshold(small,thr,0,255,cv.THRESH_BINARY_INV+cv.THRESH_OTSU); small.delete();
+  const rot=new cv.Mat(), sum=new cv.Mat();
+  const ctr=new cv.Point(thr.cols/2,thr.rows/2), sz=new cv.Size(thr.cols,thr.rows);
+  const score=a=>{
+    const M=cv.getRotationMatrix2D(ctr,a,1);
+    cv.warpAffine(thr,rot,M,sz,cv.INTER_NEAREST,cv.BORDER_CONSTANT,new cv.Scalar(0)); M.delete();
+    cv.reduce(rot,sum,1,cv.REDUCE_SUM,cv.CV_32F);
+    let s=0; const d=sum.data32F; for(let i=0;i<d.length;i++){ const v=d[i]/255; s+=v*v; }
+    return s;
+  };
+  let best=0, bs=score(0);
+  for(let a=-3;a<=3.0001;a+=0.25){ const s=score(a); if(s>bs){bs=s;best=a;} }
+  const c=best;
+  for(let a=c-0.25;a<=c+0.2501;a+=0.05){ const s=score(a); if(s>bs){bs=s;best=a;} }
+  [thr,rot,sum].forEach(m=>{try{m.delete();}catch(e){}});
+  return Math.round(best*100)/100;
+}
 
-function detectColumns(g){
+function detectColumns(g,gapLen){
   const h=g.rows,w=g.cols;
   const roi=g.roi(new cv.Rect(0,Math.floor(h*0.28),w,Math.floor(h*0.96)-Math.floor(h*0.28)));
   const bw=new cv.Mat();
   cv.adaptiveThreshold(roi,bw,255,cv.ADAPTIVE_THRESH_GAUSSIAN_C,cv.THRESH_BINARY,31,15); roi.delete();
   const inv=new cv.Mat(); cv.bitwise_not(bw,inv); bw.delete();
+  // 途切れた縦線(FAX・点線風)を列の区切りとして拾えるよう、小さな隙間をつなぐ
+  if(gapLen){
+    const kc=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(1,gapLen));
+    cv.morphologyEx(inv,inv,cv.MORPH_CLOSE,kc); kc.delete();
+  }
   const ver=new cv.Mat();
   const kv=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(1,Math.max(20,(inv.rows/30)|0)));
   cv.morphologyEx(inv,ver,cv.MORPH_OPEN,kv); inv.delete(); kv.delete();
@@ -508,17 +600,29 @@ async function ocrKeyStrip(canvas, x0, x1, scale, parser){
   return res;
 }
 
+// a の数字列が、b の数字列から1〜2桁抜けたものか(例: 300 と 34100、3200 と 31200)
+function digitsDropped(a,b){
+  const s=String(a), t=String(b);
+  const d=t.length-s.length;
+  if(d<1 || d>2) return false;
+  let i=0; for(const ch of t){ if(i<s.length && s[i]===ch) i++; }
+  return i===s.length;
+}
 function rowValue(gacList, clnList, y0, y1, rowText, ban){
   // ヒットは {cy,value,x}。10円きざみ候補を優先し、無い時だけ1円単位(信頼度1段下げ)。
   // 票が拮抗(差1以内)している時は左の列(単価は金額の左)を優先。
-  // ban: その行の品番の数字列(品番の先頭数字を価格と誤認した票を弾く)。
+  // ban: その行の品番の数字列。行テキストの票だけに使い、品番の数字が価格に
+  // 化けた票を弾く。単価列の読み(gac/cln)は品番列より右だけを読んでいるので
+  // 弾かない(105-M007 の行の単価 10,500 のように、品番の数字と偶然
+  // 先頭が同じ正しい単価まで捨ててしまうため)。
   const ok=v=>{const s=String(v);return !(ban && s.length>=4 && ban.indexOf(s)===0);};
-  const inR=a=>a.filter(r=>r.cy>=y0&&r.cy<=y1&&ok(r.value));
+  const inR=a=>a.filter(r=>r.cy>=y0&&r.cy<=y1);
   const gac=inR(gacList), cln=inR(clnList);
   const txt=parsePrices(rowText||'',1).filter(ok).map(v=>({cy:y0,value:v,x:1e9}));
   const allh=gac.concat(cln,txt);
   if(allh.length===0) return {price:null,conf:''};
   const votes={}; allh.forEach(h=>votes[h.value]=(votes[h.value]||0)+1);
+  const keys=Object.keys(votes).map(Number);
   const gset=new Set(gac.map(h=>h.value)), cset=new Set(cln.map(h=>h.value));
   const minx=v=>Math.min(...allh.filter(h=>h.value===v).map(h=>h.x));
   // 先頭の桁だけ違う値か(例: 18000と28000)。金額の桁が大きく狂う危険な誤読ペア
@@ -546,14 +650,37 @@ function rowValue(gacList, clnList, y0, y1, rowText, ban){
       const otherSrc=w=>(gset.has(w)&&!gset.has(v))||(cset.has(w)&&!cset.has(v))||(tset.has(w)&&!tset.has(v));
       if(cands.some(w=>w!==v && leadD1(w,v) && otherSrc(w))) conf='△';
     }
+    // 桁が抜けた(または増えた)形の候補が僅差で競っている時も要確認にする。
+    // 例: 34,100 を 300 と、31,200 を 3,200 と読む(細い「1」が消える)誤読は、
+    // 両方の画像で偶然そろって◎になることがあるため
+    if(keys.some(w=>w!==v && votes[w]>=n-1 && (digitsDropped(v,w)||digitsDropped(w,v)))) conf='△';
+    // 単価列の読み(4回)で1回しか読めなかった値は、行全体の文字認識の票と
+    // 一致していても要確認(読みにくいセルで、同じ欠け方をしやすいため)
+    const sv=gac.filter(h=>h.value===v).length+cln.filter(h=>h.value===v).length;
+    if(sv<=1) conf='△';
     return {price:v, conf};
   };
-  const keys=Object.keys(votes).map(Number);
   const tens=keys.filter(v=>v%UNIT_READ===0);
   if(tens.length) return pick(tens);
   const r=pick(keys);                          // 1円単位しか無い見積(例: ¥96,016)
   r.conf={'◎':'○','○':'△'}[r.conf]||r.conf;
   return r;
+}
+
+// 品番行の中で「品番そのもの」が占める横範囲 [x0,x1] を返す。
+// 左から最初の「数字3桁以上を含む語」と、それに隙間なく続く語(OCRが品番を
+// 分割した時の残り)だけを品番とみなす。単価列が左寄りの様式で、単価や金額まで
+// 品番列と誤認すると、単価列が丸ごと読み飛ばされてしまうため。
+function keyWordSpan(wds, W){
+  if(!wds || !wds.length) return null;
+  const ws=wds.slice().sort((a,b)=>a.x0-b.x0);
+  const i=ws.findIndex(w=>((w.t.match(/\d/g)||[]).length>=3) && w.x0<W*0.45);
+  if(i<0) return null;
+  let x0=ws[i].x0, x1=ws[i].x1;
+  const adj=w=>Math.max(10,(w.h||30)*0.6);
+  for(let j=i+1;j<ws.length;j++){ if(ws[j].x0-x1<=adj(ws[j])) x1=Math.max(x1,ws[j].x1); else break; }
+  for(let j=i-1;j>=0;j--){ if(x0-ws[j].x1<=adj(ws[j])) x0=Math.min(x0,ws[j].x0); else break; }
+  return [x0,x1];
 }
 
 // 単価列の自動選択。数値列が2つ以上→右から2番目が単価(一番右は金額)。
@@ -562,7 +689,20 @@ function rowValue(gacList, clnList, y0, y1, rowText, ban){
 function autoTankaColumn(columns, words, bands, W, keyX){
   if(columns.length<2) return {tanka:null,kingaku:null};
   const gaps=[]; for(let i=0;i<columns.length-1;i++) gaps.push([columns[i],columns[i+1]]);
-  const numWords=words.filter(w=>/\d{3,}/.test((w.text||'').replace(/[,.]/g,'')))
+  // 金額らしい語(1,050 / ¥10,500 / FAXで崩れた 4,5OO や 4,500| も)だけを数える。
+  // 品番・型番・日付・電話番号(途中に - や / を含む、英字が多い)は数えない
+  const core=t=>(t||'').trim().replace(/[Oo]/g,'0').replace(/^[^0-9A-Za-z]+|[^0-9A-Za-z]+$/g,'');
+  const priceLike=t=>{
+    const c=core(t);
+    if(/[-\/:]/.test(c)) return false;
+    const al=c.replace(/[^0-9A-Za-z]/g,''), dg=al.replace(/\D/g,'');
+    if(dg.length<3 || dg.length/al.length<0.8) return false;
+    return parseInt(dg,10)>=PRICE_MIN;
+  };
+  // 数量らしい語(1〜3桁の小さい整数)
+  const qtyLike=t=>{const c=core(t); return /^\d{1,3}$/.test(c) && parseInt(c,10)<PRICE_MIN;};
+  const qtyWords=words.filter(w=>qtyLike(w.text)).map(w=>({cx:(w.bbox.x0+w.bbox.x1)/2/W, cy:(w.bbox.y0+w.bbox.y1)/2}));
+  const numWords=words.filter(w=>priceLike(w.text))
     .map(w=>({cx:(w.bbox.x0+w.bbox.x1)/2/W, cy:(w.bbox.y0+w.bbox.y1)/2, px:(w.bbox.x0+w.bbox.x1)/2}))
     .filter(nw=>!(keyX && nw.px>=keyX[0] && nw.px<=keyX[1]));   // 品番列内の数字は除外
   const hits=gaps.map(()=>0);
@@ -583,6 +723,14 @@ function autoTankaColumn(columns, words, bands, W, keyX){
   if(numeric.length===0) return {tanka:null,kingaku:null};
   if(numeric.length>=2) return {tanka:gaps[numeric[numeric.length-2]],kingaku:null};
   const gi=numeric[0];
+  // 数値列が1つだけ: ふつうは「単価欄が空欄で金額だけ書いてある」見積なので左隣を単価に。
+  // ただし左隣が数量列(小さい整数ばかり)なら、見つかった列こそ単価
+  // (金額列の数字がFAX等で崩れて数えられなかった)。数量を単価として読まない
+  if(gi>=1){
+    const L=gaps[gi-1];
+    const qn=sample.filter(b=>qtyWords.some(q=>q.cx>=L[0]&&q.cx<=L[1]&&q.cy>=b.y0&&q.cy<=b.y1)).length;
+    if(qn>=n*0.4) return {tanka:gaps[gi], kingaku:(gi+1<gaps.length?gaps[gi+1]:null)};
+  }
   return {tanka:(gi>=1?gaps[gi-1]:null), kingaku:gaps[gi]};
 }
 
@@ -644,17 +792,12 @@ async function buildArtifacts(file, idx, progress){
     const words=getWords(data);
     const raw=[];
     groupBands(words,16).forEach(b=>{
-      const digXs=[];
-      b.it.forEach(w=>{
-        const nd=((w.text||'').match(/\d/g)||[]).length;
-        if(nd>=3 && w.bbox.x0 < pre.W*0.45){ digXs.push(w.bbox.x0, w.bbox.x1); }
-      });
       raw.push({
         joined:b.it.map(w=>w.text).join(''),
         left:b.it.filter(w=>w.bbox.x0<pre.W*0.5).map(w=>w.text).join(' '),
         y0:Math.min(...b.it.map(w=>w.bbox.y0))-3,
         y1:Math.max(...b.it.map(w=>w.bbox.y1))+3,
-        digXs});
+        wds:b.it.map(w=>({t:w.text||'',x0:w.bbox.x0,x1:w.bbox.x1,h:w.bbox.y1-w.bbox.y0}))});
     });
     arts.push({kind:'ocr', ...pre, words, raw, pageImg});
   }
@@ -731,12 +874,16 @@ async function computeRows(arts, tankaIndex, progress){
     for(const rb of a.raw){
       const key=keyOf(rb.left,rb.joined);
       if(!key) continue;
-      bands.push({key,joined:rb.joined,y0:rb.y0,y1:rb.y1});
-      (rb.digXs||[]).forEach(x=>kxs.push(x));
+      bands.push({key,joined:rb.joined,y0:rb.y0,y1:rb.y1,wds:rb.wds});
+      const sp=keyWordSpan(rb.wds,W);
+      if(sp) kxs.push(sp[0],sp[1]);
     }
     a.bands2=bands;
     a.kx=[kxs.length?Math.max(0,Math.min(...kxs)-12):(W*0.02|0),
           kxs.length?Math.min(W,Math.max(...kxs)+12):(W*0.30|0)];
+    // 行テキストの票は品番列より右の語だけ・語の間に空白を入れて使う
+    // (品番の数字や、隣の数量「1」が単価にくっついた値を拾わないため)
+    bands.forEach(b=>{ b.rtext=(b.wds||[]).filter(w=>w.x0>a.kx[1]+6).map(w=>w.t).join(' '); });
     if(tankaIndex!=null && a.columns.length>=2 && tankaIndex<a.columns.length-1){
       a.col=[a.columns[tankaIndex], a.columns[tankaIndex+1]]; a.kcol=null;
     } else {
@@ -784,14 +931,14 @@ async function computeRows(arts, tankaIndex, progress){
     if(col){ x0=(W*col[0])|0; x1=(W*col[1])|0; } else { x0=(W*0.40)|0; x1=(W*0.90)|0; }
     let cx1=x1;
 
-    let gacList=(await ocrColumnStrip(a.gacCanvas,x0,x1,2)).concat(await ocrColumnStrip(a.gacCanvas,x0,x1,3));
+    let gacList=(await ocrColumnStrip(a.gacNLCanvas,x0,x1,2)).concat(await ocrColumnStrip(a.gacNLCanvas,x0,x1,3));
     let clnList=(await ocrColumnStrip(a.cleanCanvas,x0,x1,2)).concat(await ocrColumnStrip(a.cleanCanvas,x0,x1,3));
     // 品番・品名領域(kx1より左)の数字は型番の断片なので単価票に使わない
     gacList=gacList.filter(h=>h.x>kx1+6); clnList=clnList.filter(h=>h.x>kx1+6);
     let kgacList=[], kclnList=[];
     if(kcol){
       const kxx0=(W*kcol[0])|0, kxx1=(W*kcol[1])|0; cx1=kxx1;
-      kgacList=(await ocrColumnStrip(a.gacCanvas,kxx0,kxx1,2)).concat(await ocrColumnStrip(a.gacCanvas,kxx0,kxx1,3));
+      kgacList=(await ocrColumnStrip(a.gacNLCanvas,kxx0,kxx1,2)).concat(await ocrColumnStrip(a.gacNLCanvas,kxx0,kxx1,3));
       kclnList=(await ocrColumnStrip(a.cleanCanvas,kxx0,kxx1,2)).concat(await ocrColumnStrip(a.cleanCanvas,kxx0,kxx1,3));
     }
     const readPrice=(y0,y1,rowText,ban)=>{
@@ -806,7 +953,7 @@ async function computeRows(arts, tankaIndex, progress){
     };
 
     // --- 品番列も加工なし/あり×2スケールで読んで多数決 ---
-    const keysG=(await ocrKeyStrip(a.gacCanvas,kx0,kx1,2,stripParser)).concat(await ocrKeyStrip(a.gacCanvas,kx0,kx1,3,stripParser));
+    const keysG=(await ocrKeyStrip(a.gacNLCanvas,kx0,kx1,2,stripParser)).concat(await ocrKeyStrip(a.gacNLCanvas,kx0,kx1,3,stripParser));
     const keysC=(await ocrKeyStrip(a.cleanCanvas,kx0,kx1,2,stripParser)).concat(await ocrKeyStrip(a.cleanCanvas,kx0,kx1,3,stripParser));
 
     // 列読みの各ヒットは「最も近い行」1つだけに割り当てる。
@@ -826,11 +973,11 @@ async function computeRows(arts, tankaIndex, progress){
       if(mergedB.length){
         const p=mergedB[mergedB.length-1];
         if((b.y0+b.y1)/2-(p.y0+p.y1)/2<=rowH*2.2 && sameCell(p.key,b.key)){
-          p.joined+=b.joined; p.y1=Math.max(p.y1,b.y1);
+          p.joined+=b.joined; p.rtext=(p.rtext||'')+' '+(b.rtext||''); p.y1=Math.max(p.y1,b.y1);
           continue;
         }
       }
-      mergedB.push({key:b.key,joined:b.joined,y0:b.y0,y1:b.y1});
+      mergedB.push({key:b.key,joined:b.joined,rtext:b.rtext,y0:b.y0,y1:b.y1});
     }
     bands.length=0; mergedB.forEach(b=>bands.push(b));
     const centers=bands.map(b=>(b.y0+b.y1)/2);
@@ -861,7 +1008,7 @@ async function computeRows(arts, tankaIndex, progress){
       if(!jflag){
         const ban=top.replace(/\D/g,'');
         const cy0=centers[bi]-1, cy1=centers[bi]+1;
-        let rv=rowValue(perSG[bi],perSC[bi],cy0,cy1,(kcol||anchored)?'':b.joined,ban);
+        let rv=rowValue(perSG[bi],perSC[bi],cy0,cy1,(kcol||anchored)?'':(b.rtext||''),ban);
         if(rv.price==null && kcol){
           rv=rowValue(perKSG[bi],perKSC[bi],cy0,cy1,'',ban);
           rv.conf={'◎':'○','○':'△'}[rv.conf]||rv.conf;
@@ -1295,7 +1442,7 @@ async function applyColumn(){
 // 読取りが終わったページの高解像度キャンバス等を解放する(表示用のpageImgは残す)
 function releaseArts(arts){
   (arts||[]).forEach(a=>{
-    a.gacCanvas=null; a.cleanCanvas=null; a.words=null; a.raw=null; a.lines=null;
+    a.gacCanvas=null; a.gacNLCanvas=null; a.cleanCanvas=null; a.words=null; a.raw=null; a.lines=null;
     a.bands2=null; a.rows2=null;
   });
 }
