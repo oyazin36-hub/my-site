@@ -418,6 +418,9 @@ def normalize_key(text_joined):
 # 例: OM6283-08-001 (英2+数4-数2-数3) / OM6283 07 002 (空白区切り) など。
 _CAND_HYPHEN = re.compile(r'[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{1,10}){1,3}')
 _CAND_SPACE = re.compile(r'[A-Za-z0-9]{4,8}(?: [A-Za-z0-9]{1,4}){1,3}')
+# 区切りの無い1語の品番(例: M1113 / AB2045C)。英字と数字(3つ以上)が混ざった語
+_CAND_SOLO = re.compile(r'(?<![A-Za-z0-9-])[A-Za-z0-9]{4,16}(?![A-Za-z0-9-])')
+_TELFAX = re.compile(r'^(?:TEL|FAX)', re.I)
 _DITTO = re.compile(r'^[^A-Za-z0-9]{0,4}(\d{3})$')   # 「〃 007」のような同上行
 
 
@@ -444,17 +447,25 @@ def _shape_of(tok):
 _CONTACT = re.compile(r'TEL|FAX|ＴＥＬ|ＦＡＸ|電話|携帯|〒', re.I)
 
 
-def _candidates(text, allow_space, min_digits=4):
-    pats = [_CAND_HYPHEN] + ([_CAND_SPACE] if allow_space else [])
+def _candidates(text, allow_space, min_digits=None):
+    """allow_space: False=ハイフン区切り / True=ハイフンか空白区切り / 'solo'=区切り無し1語"""
+    solo = allow_space == 'solo'
+    if min_digits is None:
+        min_digits = 3 if solo else 4
+    pats = [_CAND_SOLO] if solo else [_CAND_HYPHEN] + ([_CAND_SPACE] if allow_space else [])
     contact = bool(_CONTACT.search(text))
     found = []
     for p in pats:
         for m in p.finditer(text):
             t = m.group()
-            if not (sum(c.isdigit() for c in t) >= min_digits and 5 <= len(t) <= 24):
+            if not (sum(c.isdigit() for c in t) >= min_digits and (4 if solo else 5) <= len(t) <= 24):
                 continue
-            # 電話/FAX/郵便番号の行にある数字だけのトークンは品番候補にしない
-            if contact and not any(c.isalpha() for c in t):
+            if solo and not re.search(r'[A-Za-z]', t):
+                continue                  # 数字だけの語は数量・金額なので除く
+            # 電話/FAX番号(TEL0774-21-8168 のように英字が付いた形も)・郵便番号は品番候補にしない
+            if _TELFAX.match(t):
+                continue
+            if contact and not re.search(r'[A-Za-z]', t):
                 continue
             found.append(t)
     return found
@@ -462,8 +473,11 @@ def _candidates(text, allow_space, min_digits=4):
 
 def _learn_shape(texts):
     """行テキスト群から品番の形を学習。(shape, allow_space) か None。
-    同じ形が3行以上出てくれば品番とみなす(電話番号や日付は形が揃わない)。"""
-    for allow_space in (False, True):
+    同じ形が3行以上出てくれば品番とみなす(電話番号や日付は形が揃わない)。
+    ハイフン区切り→空白区切り→区切り無し1語の順に、3行以上かつ一番多い方式の
+    半分以上ある最初の方式を採用する(各ページの日付など数件の形が本物の品番に勝たないように)"""
+    res = []
+    for allow_space in (False, True, 'solo'):
         shapes = Counter()
         for t in texts:
             cands = _candidates(t, allow_space)
@@ -471,8 +485,11 @@ def _learn_shape(texts):
                 shapes[_shape_of(_clean_key(cands[0]))] += 1
         if shapes:
             top, n = shapes.most_common(1)[0]
-            if n >= 3:
-                return top, allow_space
+            res.append((top, allow_space, n))
+    mx = max((n for *_x, n in res), default=0)
+    for top, allow_space, n in res:
+        if n >= 3 and n >= mx * 0.5:
+            return top, allow_space
     return None
 
 

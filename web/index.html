@@ -116,7 +116,7 @@ thead th{background:#1f3a5f!important;-webkit-print-color-adjust:exact;print-col
 <header class="topbar no-print">
   <h1>相見積もり比較アプリ <span style="font-size:13px">HTML版</span></h1>
   <span class="tag">インストール不要・ブラウザだけで動作</span>
-  <span class="tag" style="margin-left:auto">版 2026-12-10a</span>
+  <span class="tag" style="margin-left:auto">版 2026-12-10b</span>
 </header>
 
 <section class="panel no-print" id="upload-panel">
@@ -298,6 +298,8 @@ function normalizeKey(joined){
 const CAND_HYPHEN=/[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{1,10}){1,3}/g;
 const CONTACT_RE=/TEL|FAX|ＴＥＬ|ＦＡＸ|電話|携帯|〒/i;
 const CAND_SPACE=/[A-Za-z0-9]{4,8}(?: [A-Za-z0-9]{1,4}){1,3}/g;
+// 区切りの無い1語の品番(例: M1113 / AB2045C)。英字と数字(3つ以上)が混ざった語
+const CAND_SOLO=/(?<![A-Za-z0-9-])[A-Za-z0-9]{4,16}(?![A-Za-z0-9-])/g;
 const DITTO_RE=/^[^A-Za-z0-9]{0,4}(\d{3})$/;
 function cleanKeyTok(t){return t.trim().toUpperCase().replace(/[ _\/]+/g,'-').replace(/^-+|-+$/g,'');}
 function shapeOf(t){
@@ -310,18 +312,22 @@ function shapeOf(t){
   }
   return out;
 }
+// allowSpace: false=ハイフン区切り / true=ハイフンか空白区切り / 'solo'=区切り無し1語
 function keyCandidates(text, allowSpace, minDigits){
-  minDigits=minDigits||4;
+  const solo=(allowSpace==='solo');
+  minDigits=minDigits||(solo?3:4);
   const found=[];
   const contact=CONTACT_RE.test(text);
-  const pats=[CAND_HYPHEN].concat(allowSpace?[CAND_SPACE]:[]);
+  const pats=solo?[CAND_SOLO]:[CAND_HYPHEN].concat(allowSpace?[CAND_SPACE]:[]);
   for(const p of pats){
     p.lastIndex=0; let m;
     while((m=p.exec(text))!==null){
       const t=m[0];
       const nd=(t.match(/\d/g)||[]).length;
-      if(!(nd>=minDigits && t.length>=5 && t.length<=24)) continue;
-      // 電話/FAX/郵便番号の行にある数字だけのトークンは品番候補にしない
+      if(!(nd>=minDigits && t.length>=(solo?4:5) && t.length<=24)) continue;
+      if(solo && !/[A-Za-z]/.test(t)) continue;   // 数字だけの語は数量・金額なので除く
+      // 電話/FAX番号(TEL0774-21-8168 のように英字が付いた形も)・郵便番号は品番候補にしない
+      if(/^(?:TEL|FAX)/i.test(t)) continue;
       if(contact && !/[A-Za-z]/.test(t)) continue;
       found.push(t);
     }
@@ -338,7 +344,11 @@ function anchoredKey(text){
   return null;
 }
 function learnShape(texts){
-  for(const allowSpace of [false,true]){
+  // ハイフン区切り→空白区切り→区切り無し1語の順に、最も多い形を数える。
+  // 3行以上あり、かつ一番多い方式の半分以上ある最初の方式を採用する
+  // (各ページの日付や電話番号のような数件の形が、57行ある本物の品番に勝たないように)
+  const res=[];
+  for(const allowSpace of [false,true,'solo']){
     const shapes={};
     texts.forEach(t=>{
       const c=keyCandidates(t,allowSpace);
@@ -346,8 +356,10 @@ function learnShape(texts){
     });
     let top=null,n=0;
     for(const s in shapes){ if(shapes[s]>n){n=shapes[s];top=s;} }
-    if(n>=3) return {shape:top,allowSpace};
+    res.push({shape:top,allowSpace,n});
   }
+  const mx=Math.max(...res.map(r=>r.n));
+  for(const r of res){ if(r.n>=3 && r.n>=mx*0.5) return {shape:r.shape,allowSpace:r.allowSpace}; }
   return null;
 }
 // 英字のOと数字の0の取り違えを、前後の文字から直す。
@@ -737,7 +749,8 @@ function autoTankaColumn(columns, words, bands, W, keyX){
 // 文字データ(テキスト層)を行ごとに取り出す（PDF.js）。OCRより確実。
 function extractTextLines(items, pageW){
   const bands=[];
-  items.slice().sort((a,b)=>a.transform[5]-b.transform[5]).forEach(it=>{
+  // PDFの座標は下が0なので、yの大きい順(=ページの上から)に並べる
+  items.slice().sort((a,b)=>b.transform[5]-a.transform[5]).forEach(it=>{
     const y=it.transform[5];
     let placed=false;
     for(const b of bands){ if(Math.abs(y-b.y)<=3){b.items.push(it);b.y=(b.y*b.n+y)/(b.n+1);b.n++;placed=true;break;} }
