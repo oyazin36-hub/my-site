@@ -49,7 +49,8 @@ PRICE_MIN, PRICE_MAX = 300, 999999
 #  ① M形式:   WIDRY07-107-M001 / 107-M001  (末尾が M+3桁)
 #  ② 図番形式: 26041-20-001                (5桁-2桁-3桁, Mなし)
 _PN_M = re.compile(r'(?:[A-Za-z]{2,6}\d{0,2}[-_ ]?)?([0-9oOlIzZeg]{3})[-_ ]?M[-_ ]?([0-9oOlIzZeBsSgt]{3})(?![A-Za-z0-9])')
-_PN_FIG = re.compile(r'([0-9oOlIzZeg]{5})[-_ ]([0-9oOlIzZeg]{2})[-_ ]([0-9oOlIzZeg]{3})')
+# 図番形式 26041-20-001。途中に枝番が1つ入る 26040-23-3-001 にも対応
+_PN_FIG = re.compile(r'([0-9oOlIzZeg]{5})[-_ ]([0-9oOlIzZeg]{2})(?:[-_ ]([0-9oOlIzZeg]{1,2}))?[-_ ]([0-9oOlIzZeg]{3})')
 _PRICE = re.compile(r'\d{1,3}(?:[,.]\d{3})|\d{3,6}')
 # OCRが数字を英字に誤読する分の補正表
 _DIGIT = str.maketrans({'o': '0', 'O': '0', 'Q': '0', 'D': '0', 'l': '1', 'I': '1',
@@ -402,13 +403,14 @@ def normalize_key(text_joined):
         suf = m.group(2).translate(_DIGIT)
         if grp.isdigit() and suf.isdigit():
             return f'{grp}-M{suf}'
-    m = _PN_FIG.search(text_joined)            # ② 図番形式 26041-20-001
+    m = _PN_FIG.search(text_joined)            # ② 図番形式 26041-20-001 / 26040-23-3-001
     if m:
         a = m.group(1).translate(_DIGIT)
         b = m.group(2).translate(_DIGIT)
-        c = m.group(3).translate(_DIGIT)
-        if a.isdigit() and b.isdigit() and c.isdigit():
-            return f'{a}-{b}-{c}'
+        x = (m.group(3) or '').translate(_DIGIT)
+        c = m.group(4).translate(_DIGIT)
+        if a.isdigit() and b.isdigit() and (x == '' or x.isdigit()) and c.isdigit():
+            return f'{a}-{b}-{x}-{c}' if x else f'{a}-{b}-{c}'
     return None
 
 
