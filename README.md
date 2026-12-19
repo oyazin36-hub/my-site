@@ -6,13 +6,14 @@
 人が入力するのは **社名** と **倍率** だけ。AIビジョンは使わず、
 OCR（Tesseract）＋ 画像の前処理（傾き補正・罫線除去・くっきり化）で読み取ります。
 
-## 2つの版があります
+## 3つの版があります
 | 版 | 動かし方 | 特徴 |
 |---|---|---|
-| **HTML版（おすすめ）** | `web/index.html` をブラウザで開くだけ | **インストール不要**。Python/Tesseract不要。→ [web/説明書.md](web/説明書.md) |
-| Python版 | `起動.bat`（Windows）/ `python app.py` | サーバー型。速い。Python+Tesseractが必要。→ [説明書_Windows.md](説明書_Windows.md) |
+| **デスクトップ版** | `相見積もり比較.exe` をダブルクリック | **専用ウィンドウで起動・ネット接続不要**。中身はHTML版と同じ。→ [desktop/説明書.md](desktop/説明書.md) |
+| **HTML版** | `web/index.html` をブラウザで開くだけ | **インストール不要**。初回だけ読取りエンジンをネットから取得。→ [web/説明書.md](web/説明書.md) |
+| Python版 | `起動.bat`（Windows）/ `python app.py` | サーバー型。Python+Tesseractが必要。→ [説明書_Windows.md](説明書_Windows.md) |
 
-どちらもブラウザ上で同じ比較表・A4印刷が使えます。手軽さ重視なら **HTML版** をどうぞ。
+どれも同じ比較表・A4印刷が使えます。デスクトップ版は `bash desktop/build.sh` で HTML版から作ります。
 
 ---
 （以下はPython版の説明です）
